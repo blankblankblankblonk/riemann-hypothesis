@@ -1,0 +1,106 @@
+name: Validate Theorem C refactor
+
+on:
+  push:
+    branches: [ci/verify-theorem-c-completion]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    if: github.event.repository.fork
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    env:
+      BASE_SHA: f3dab36808ec23b80889bdfd2820a54a4eb1506d
+      SOURCE: src/New/Determinant/Twist/LongForms.lean
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Identify candidate and switch to its published baseline
+        run: |
+          git fetch --no-tags --depth=1 https://github.com/leanprover-community/riemann-hypothesis.git "$BASE_SHA"
+          git diff --exit-code "$BASE_SHA" "$GITHUB_SHA" -- lakefile.toml lake-manifest.json lean-toolchain
+          if git diff --quiet "$BASE_SHA" "$GITHUB_SHA" -- "$SOURCE"; then
+            echo 'The candidate does not change LongForms.lean.' >&2
+            exit 1
+          fi
+          git diff --stat "$BASE_SHA" "$GITHUB_SHA" -- src
+          git switch --detach "$BASE_SHA"
+
+      - name: Make room for the proof libraries on the disposable runner
+        run: |
+          df -h "$GITHUB_WORKSPACE"
+          sudo rm -rf -- /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup
+          df -h "$GITHUB_WORKSPACE"
+
+      - name: Install the project's pinned Lean toolchain
+        run: |
+          grep -Fxq 'leanprover/lean4:v4.37.0-rc1' lean-toolchain
+          curl --fail --silent --show-error --location --retry 3 \
+            https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh \
+            --output "$RUNNER_TEMP/elan-init.sh"
+          sh "$RUNNER_TEMP/elan-init.sh" -y --default-toolchain none --no-modify-path
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+          "$HOME/.elan/bin/lean" --version
+
+      - name: Fetch only the dependency commits in the baseline manifest
+        run: |
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+          import subprocess
+
+          manifest = json.loads(Path('lake-manifest.json').read_text())
+          packages = Path(manifest['packagesDir'])
+          packages.mkdir(parents=True, exist_ok=True)
+          for package in manifest['packages']:
+              path = packages / package['name']
+              subprocess.run(['git', 'init', '--quiet', str(path)], check=True)
+              git = ['git', '-C', str(path)]
+              subprocess.run([*git, 'remote', 'add', 'origin', package['url']], check=True)
+              subprocess.run([*git, 'fetch', '--quiet', '--no-tags', '--depth=1', 'origin', package['rev']], check=True)
+              subprocess.run([*git, 'checkout', '--quiet', '--detach', package['rev']], check=True)
+          PY
+
+      - name: Restore Mathlib and discard its compressed downloads
+        env:
+          MATHLIB_CACHE_DIR: ${{ runner.temp }}/mathlib-downloads
+          MATHLIB_CACHE_GET_URL: https://cache.mathlib.org/mathlib4
+        run: |
+          lake exe mathlib/cache get
+          find "$MATHLIB_CACHE_DIR" -type f -name '*.ltar' -delete
+          df -h "$GITHUB_WORKSPACE"
+
+      - name: Restore Tau Ceti and the exact upstream proof cache
+        run: |
+          ulimit -Sn "$(ulimit -Hn)"
+          export LAKE_CACHE_DIR="$PWD/.lake/cache"
+          python3 -I scripts/tauceti-cache-get.py
+          python3 -I scripts/ci-cache-get.py --jobs 4
+
+      - name: Compile the changed module and the full candidate proof
+        run: |
+          set -o pipefail
+          git switch --detach "$GITHUB_SHA"
+          git rev-parse HEAD
+          lake build +New.Determinant.Twist.LongForms 2>&1 | tee "$RUNNER_TEMP/target-build.log"
+          lake build 2>&1 | tee "$RUNNER_TEMP/full-build.log"
+          if grep -n -e 'declaration uses `sorry`' -e "declaration uses 'sorry'" \
+              "$RUNNER_TEMP/target-build.log" "$RUNNER_TEMP/full-build.log"; then
+            echo 'Lean reported a declaration using sorry.' >&2
+            exit 1
+          fi
+
+      - name: Check the axiom lists of all five theorems
+        run: |
+          set -o pipefail
+          lake env lean scripts/PrintAxioms.lean 2>&1 | tee "$RUNNER_TEMP/axioms.log"
+          printf "'%s' depends on axioms: [propext, Classical.choice, Quot.sound]\n" \
+            riemannHypothesis riemannZeta_eq_zero_re LFunction_ne_zero_of_half_lt_re \
+            LFunction_eq_zero_re LFunction_eq_zero_re_of_isPrimitive > "$RUNNER_TEMP/expected-axioms.log"
+          diff -u "$RUNNER_TEMP/expected-axioms.log" "$RUNNER_TEMP/axioms.log"
